@@ -1,0 +1,93 @@
+import sys
+import json
+import boto3
+from awsglue.utils import getResolvedOptions
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from pyspark.context import SparkContext
+from pyspark.sql.functions import *
+from pyspark.sql.types import *
+
+args = getResolvedOptions(sys.argv, ['JOB_NAME'])
+sc = SparkContext()
+glueContext = GlueContext(sc)
+spark = glueContext.spark_session
+job = Job(glueContext)
+job.init(args['JOB_NAME'], args)
+
+BUCKET = "s3://energy-load-forecasting-mtsu"
+
+# Load features
+df = spark.read.option("header","true")\
+    .option("inferSchema","true")\
+    .csv(f"{BUCKET}/features/pjm_features/")
+
+df = df.dropna()
+df = df.withColumn("value", col("value").cast("double"))
+
+# Time-based train/test split (80/20)
+total = df.count()
+train_size = int(total * 0.8)
+df_sorted = df.orderBy("period")
+df_train = df_sorted.limit(train_size)
+df_test = df_sorted.subtract(df_train)
+
+# Baseline: seasonal naive (use lag_168h as prediction)
+df_test_baseline = df_test.withColumn(
+    "baseline_pred", col("lag_168h")
+).withColumn(
+    "baseline_error", abs(col("value") - col("lag_168h"))
+)
+
+baseline_mae = df_test_baseline.agg(
+    avg("baseline_error").alias("mae")
+).collect()[0]["mae"]
+
+baseline_rmse = df_test_baseline.withColumn(
+    "sq_error", pow(col("value") - col("lag_168h"), 2)
+).agg(sqrt(avg("sq_error")).alias("rmse")).collect()[0]["rmse"]
+
+# ML model: XGBoost via Spark MLlib GBT
+from pyspark.ml.feature import VectorAssembler
+from pyspark.ml.regression import GBTRegressor
+from pyspark.ml.evaluation import RegressionEvaluator
+
+features = ["hour","day_of_week","month","year",
+            "is_weekend","lag_1h","lag_24h","lag_168h",
+            "rolling_avg_24h"]
+
+assembler = VectorAssembler(inputCols=features, outputCol="features")
+df_train_vec = assembler.transform(df_train).select("features","value")
+df_test_vec  = assembler.transform(df_test).select("features","value","period")
+
+gbt = GBTRegressor(featuresCol="features", labelCol="value", maxIter=50)
+model = gbt.fit(df_train_vec)
+predictions = model.transform(df_test_vec)
+
+evaluator_mae  = RegressionEvaluator(labelCol="value", predictionCol="prediction", metricName="mae")
+evaluator_rmse = RegressionEvaluator(labelCol="value", predictionCol="prediction", metricName="rmse")
+
+ml_mae  = evaluator_mae.evaluate(predictions)
+ml_rmse = evaluator_rmse.evaluate(predictions)
+
+# Save predictions
+predictions.select("period","value","prediction")\
+    .withColumnRenamed("value","actual")\
+    .write.mode("overwrite")\
+    .option("header","true")\
+    .csv(f"{BUCKET}/outputs/predictions")
+
+# Save metrics
+metrics = spark.createDataFrame([
+    ("Baseline (Seasonal Naive)", float(baseline_mae), float(baseline_rmse)),
+    ("GBT Regressor (ML)",        float(ml_mae),       float(ml_rmse))
+], ["model", "MAE", "RMSE"])
+
+metrics.write.mode("overwrite")\
+    .option("header","true")\
+    .csv(f"{BUCKET}/outputs/model_metrics")
+
+print(f"Baseline MAE={baseline_mae:.2f} RMSE={baseline_rmse:.2f}")
+print(f"ML MAE={ml_mae:.2f} RMSE={ml_rmse:.2f}")
+
+job.commit()
